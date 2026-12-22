@@ -1,0 +1,14 @@
+{
+  "name": "tigr_avb",
+  "description": "Android Verified Boot 2.0 (AVB) vbmeta image and footer parser, unsigned vbmeta builder, flag patcher and SHA-256/SHA-512 descriptor verification, in pure Tigr.",
+  "summary": "",
+  "domain": "",
+  "use_when": "",
+  "keywords": [],
+  "latest": "",
+  "versions": {},
+  "imports": [
+    "avb"
+  ],
+  "verified_targets": []
+}
