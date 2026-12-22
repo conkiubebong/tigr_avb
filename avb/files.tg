@@ -1,0 +1,85 @@
+"""AVB on files: large images are read in pieces, never loaded whole.
+
+Windows build: uses `tigrfs_windows`. Hashing reads `CHUNK` bytes at a time.
+"""
+
+import tigrfs_windows as fs
+from avb import AvbVBMeta, AvbFooter, AvbDescriptor, vbmeta_parse, vbmeta_total_size, vbmeta_magic_at, footer_parse_bytes
+from avb import hash_descriptor_start, hash_descriptor_finish, patch_flags, FOOTER_SIZE, HEADER_SIZE
+from avb.sha import Hasher, to_hex
+
+CHUNK: int = 1048576
+
+
+def file_footer_present(path: str) -> bool:
+    n: int = fs.file_size(path)
+    if n < FOOTER_SIZE:
+        return False
+    f: list[int] = fs.read_range(path, n - FOOTER_SIZE, 4)
+    return f[0] == 65 and f[1] == 86 and f[2] == 66 and f[3] == 102
+
+
+def footer_file_parse(path: str) -> AvbFooter:
+    """Footer of the partition image file `path` (reads only its last 64 bytes)."""
+    n: int = fs.file_size(path)
+    if n < FOOTER_SIZE:
+        raise ValueError("avb: file shorter than a footer")
+    ft: AvbFooter = footer_parse_bytes(fs.read_range(path, n - FOOTER_SIZE, FOOTER_SIZE))
+    if ft.vbmeta_offset + ft.vbmeta_size > n - FOOTER_SIZE or ft.original_image_size > ft.vbmeta_offset:
+        raise ValueError("avb: footer offsets are outside the file")
+    return ft
+
+
+def vbmeta_file_parse(path: str, offset: int = 0) -> AvbVBMeta:
+    """Parse the vbmeta image at `offset` of `path`, reading only that image."""
+    n: int = fs.file_size(path)
+    if offset < 0 or offset + HEADER_SIZE > n:
+        raise ValueError("avb: vbmeta header is outside the file")
+    total: int = vbmeta_total_size(fs.read_range(path, offset, HEADER_SIZE))
+    if offset + total > n:
+        raise ValueError("avb: vbmeta image is outside the file")
+    return vbmeta_parse(fs.read_range(path, offset, total), 0)
+
+
+def footer_file_vbmeta(path: str) -> AvbVBMeta:
+    """The vbmeta that the footer of the image file `path` points to."""
+    ft: AvbFooter = footer_file_parse(path)
+    return vbmeta_file_parse(path, ft.vbmeta_offset)
+
+
+def file_digest(path: str, algo: str, salt: list[int], offset: int, length: int) -> list[int]:
+    """Digest of salt + file[offset:offset+length], hashed in chunks."""
+    if offset < 0 or length < 0 or offset + length > fs.file_size(path):
+        raise ValueError("avb: range is outside the file")
+    hs: Hasher = Hasher(algo)
+    hs.update(salt)
+    pos: int = 0
+    while pos < length:
+        n: int = length - pos
+        if n > CHUNK:
+            n = CHUNK
+        hs.update(fs.read_range(path, offset + pos, n))
+        pos += n
+    return hs.digest()
+
+
+def hash_descriptor_check_file(d: AvbDescriptor, path: str, offset: int = 0) -> bool:
+    """True when file[offset:offset+image_size] matches hash descriptor `d`
+    (False when the file is too short)."""
+    if d.kind != "hash":
+        raise ValueError("avb: not a hash descriptor")
+    if offset + d.image_size > fs.file_size(path):
+        return False
+    return file_digest(path, d.hash_algorithm, d.salt, offset, d.image_size) == d.digest
+
+
+def file_patch_flags(path: str, flags: int) -> int:
+    """Set the vbmeta header flags of `path` in place (a vbmeta image, or a
+    partition image with an AVB footer). Returns the offset that was patched."""
+    off: int = 0
+    if not vbmeta_magic_at(fs.read_range(path, 0, 4), 0):
+        off = footer_file_parse(path).vbmeta_offset
+    hdr: list[int] = fs.read_range(path, off, HEADER_SIZE)
+    patch_flags(hdr, 0, flags)
+    fs.write_range(path, off + 120, hdr[120:124])
+    return off

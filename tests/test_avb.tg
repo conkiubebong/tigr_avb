@@ -1,0 +1,318 @@
+from avb import AvbVBMeta, AvbDescriptor, AvbFooter, vbmeta_parse, vbmeta_pack, vbmeta_build_unsigned, vbmeta_verify_hash
+from avb import vbmeta_patch_flags, patch_flags, vbmeta_total_size, find_descriptor, footer_pack, footer_parse, footer_present
+from avb import footer_vbmeta, image_patch_flags, image_original, hash_descriptor_check, hash_descriptor_compute
+from avb import hash_descriptor_start, hash_descriptor_finish, algorithm_name, public_key_bits, public_key_sha256
+from avb import FLAG_HASHTREE_DISABLED, FLAG_VERIFICATION_DISABLED
+from avb.sha import Hasher, sha256, sha512, to_hex, from_hex
+
+
+class Test:
+    passed: int
+    failed: int
+
+    def __init__(self) -> None:
+        self.passed = 0
+        self.failed = 0
+
+    def ok(self, value: bool, name: str) -> None:
+        if value:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + name)
+
+
+t: Test = Test()
+
+
+def text(s: str) -> list[int]:
+    out: list[int] = []
+    for ch in s:
+        out.append(ord(ch))
+    return out
+
+
+def raises_parse(data: list[int]) -> bool:
+    try:
+        vbmeta_parse(data)
+    except ValueError:
+        return True
+    return False
+
+
+def filled(n: int, v: int) -> list[int]:
+    out: list[int] = []
+    k: int = 0
+    while k < n:
+        out.append(v)
+        k += 1
+    return out
+
+
+# ---- SHA vectors
+t.ok(to_hex(sha256([])) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "sha256 empty")
+t.ok(to_hex(sha256(text("abc"))) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "sha256 abc")
+t.ok(to_hex(sha256(text("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"))) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1", "sha256 448 bits")
+t.ok(to_hex(sha512([])) == "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e", "sha512 empty")
+t.ok(to_hex(sha512(text("abc"))) == "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f", "sha512 abc")
+t.ok(to_hex(sha512(text("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"))) == "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909", "sha512 896 bits")
+big: list[int] = []
+n: int = 0
+while n < 300:
+    big.append((n * 7 + 3) & 255)
+    n += 1
+whole256: list[int] = sha256(big)
+whole512: list[int] = sha512(big)
+for step in [1, 7, 63, 64, 65, 127, 128, 129, 300]:
+    h1: Hasher = Hasher("sha256")
+    h2: Hasher = Hasher("sha512")
+    p: int = 0
+    while p < 300:
+        e: int = p + step
+        if e > 300:
+            e = 300
+        h1.update(big[p:e])
+        h2.update(big[p:e])
+        p = e
+    t.ok(h1.digest() == whole256 and h2.digest() == whole512, "streaming step " + str(step))
+t.ok(to_hex(sha256(from_hex("00ff10"))) == to_hex(sha256([0, 255, 16])), "hex helpers")
+bad_algo: bool = False
+try:
+    Hasher("md5")
+except ValueError:
+    bad_algo = True
+t.ok(bad_algo, "unsupported algorithm rejected")
+# lengths around the padding boundary (55, 56, 111, 112 bytes) match known digests
+t.ok(to_hex(sha256(filled(55, 97))) == "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318", "sha256 55 bytes")
+t.ok(to_hex(sha256(filled(56, 97))) == "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a", "sha256 56 bytes")
+t.ok(to_hex(sha256(filled(64, 97))) == "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb", "sha256 64 bytes")
+t.ok(to_hex(sha512(filled(111, 97))) == "fa9121c7b32b9e01733d034cfc78cbf67f926c7ed83e82200ef86818196921760b4beff48404df811b953828274461673c68d04e297b0eb7b2b4d60fc6b566a2", "sha512 111 bytes")
+t.ok(to_hex(sha512(filled(112, 97))) == "c01d080efd492776a1c43bd23dd99d0a2e626d481e16782e75d54c2503b5dc32bd05f0f1ba33e568b88fd2d970929b719ecbb152f58f130a407c8830604b70ca", "sha512 112 bytes")
+t.ok(to_hex(sha512(filled(128, 97))) == "b73d1929aa615934e61a871596b3f3b33359f42b8175602e89f7e06e5f658a243667807ed300314b95cacdd579f3e33abdfbe351909519a846d465c59582f321", "sha512 128 bytes")
+
+# ---- hand built vbmeta: header bytes written out by hand, no builder
+salt: list[int] = [1, 2, 3, 4]
+payload: list[int] = text("boot partition payload")
+hd: AvbDescriptor = AvbDescriptor()
+hd.partition_name = "boot"
+hd.salt = salt
+hd.image_size = len(payload)
+hd.digest = hash_descriptor_compute(hd, payload)
+pd: AvbDescriptor = AvbDescriptor()
+pd.tag = 0
+pd.kind = "property"
+pd.key = "com.android.build.boot.os_version"
+pd.value = "16"
+desc: list[int] = []
+dbody: list[int] = []
+dbody.extend(from_hex("000000000000" + "0016"))
+dbody.extend(from_hex("736861323536"))
+while len(dbody) < 8 + 32:
+    dbody.append(0)
+dbody.extend(from_hex("00000004" + "00000004" + "00000020" + "00000000"))
+dbody.extend(filled(60, 0))
+dbody.extend(text("boot"))
+dbody.extend(salt)
+dbody.extend(hd.digest)
+while len(dbody) % 8 != 0:
+    dbody.append(0)
+desc = from_hex("0000000000000002")
+ln: int = len(dbody)
+desc.extend([0, 0, 0, 0, 0, 0, (ln >> 8) & 255, ln & 255])
+desc.extend(dbody)
+t.ok(len(desc) == 176, "hand hash descriptor size is 176")
+
+vb: AvbVBMeta = AvbVBMeta()
+vb.descriptors.append(hd)
+vb.descriptors.append(pd)
+vb.release_string = "avb_test 1.0"
+vb.rollback_index = 5
+vb.rollback_index_location = 1
+vb.flags = 0
+raw: list[int] = vbmeta_pack(vb)
+t.ok(raw[0] == 65 and raw[1] == 86 and raw[2] == 66 and raw[3] == 48, "magic AVB0")
+t.ok(len(raw) % 64 == 0 and len(raw) >= 256, "size is a multiple of 64")
+t.ok(raw[256:256 + 176] == desc, "descriptor bytes equal the hand vector")
+t.ok(raw[112 + 7] == 5 and raw[124 + 3] == 1 and raw[128] == 97, "rollback index, location and release string offsets")
+back: AvbVBMeta = vbmeta_parse(raw)
+t.ok(len(back.descriptors) == 2 and back.descriptors[0].kind == "hash" and back.descriptors[1].kind == "property", "descriptors parsed")
+t.ok(back.descriptors[0].partition_name == "boot" and back.descriptors[0].salt == salt and back.descriptors[0].digest == hd.digest, "hash descriptor fields")
+t.ok(back.descriptors[1].key == "com.android.build.boot.os_version" and back.descriptors[1].value == "16", "property fields")
+t.ok(back.release_string == "avb_test 1.0" and back.rollback_index == 5 and back.rollback_index_location == 1, "header fields")
+t.ok(vbmeta_pack(back) == raw, "parse -> pack round trip")
+t.ok(vbmeta_total_size(raw[0:256]) == len(raw), "total size from header")
+t.ok(vbmeta_parse(raw + filled(4000, 0)).release_string == "avb_test 1.0", "trailing padding ignored")
+t.ok(find_descriptor(back, "hash", "boot") == 0 and find_descriptor(back, "hash", "system") == -1 and find_descriptor(back, "property") == 1, "find_descriptor")
+t.ok(hash_descriptor_check(back.descriptors[0], payload), "hash descriptor matches payload")
+t.ok(hash_descriptor_check(back.descriptors[0], payload + [9, 9]), "extra bytes after image_size ignored")
+wrong: list[int] = list(payload)
+wrong[3] = wrong[3] ^ 1
+t.ok(not hash_descriptor_check(back.descriptors[0], wrong), "modified payload detected")
+t.ok(not hash_descriptor_check(back.descriptors[0], payload[0:5]), "short payload detected")
+hs: Hasher = hash_descriptor_start(back.descriptors[0])
+hs.update(payload[0:10])
+hs.update(payload[10:len(payload)])
+t.ok(hash_descriptor_finish(back.descriptors[0], hs), "chunked descriptor check")
+t.ok(algorithm_name(back) == "NONE" and vbmeta_verify_hash(back) and public_key_bits(back) == 0 and public_key_sha256(back) == "", "algorithm NONE")
+
+# every descriptor kind round trips
+vb2: AvbVBMeta = AvbVBMeta()
+vb2.descriptors.append(hd)
+ht: AvbDescriptor = AvbDescriptor()
+ht.tag = 1
+ht.kind = "hashtree"
+ht.partition_name = "system"
+ht.hash_algorithm = "sha1"
+ht.salt = [9, 8, 7]
+ht.digest = filled(20, 3)
+ht.image_size = 123456
+ht.tree_offset = 123456
+ht.tree_size = 8192
+ht.fec_num_roots = 2
+ht.fec_offset = 131648
+ht.fec_size = 4096
+ht.flags = 2
+cl: AvbDescriptor = AvbDescriptor()
+cl.tag = 3
+cl.kind = "kernel_cmdline"
+cl.cmdline = "androidboot.veritymode=eio"
+cl.flags = 1
+ch: AvbDescriptor = AvbDescriptor()
+ch.tag = 4
+ch.kind = "chain_partition"
+ch.partition_name = "vbmeta_system"
+ch.rollback_index_location = 2
+ch.public_key = filled(520, 7)
+un: AvbDescriptor = AvbDescriptor()
+un.tag = 99
+un.kind = "unknown"
+un.body = [1, 2, 3, 4, 5, 6, 7, 8]
+vb2.descriptors.append(ht)
+vb2.descriptors.append(cl)
+vb2.descriptors.append(ch)
+vb2.descriptors.append(un)
+vb2.descriptors.append(pd)
+vb2.public_key = filled(100, 5)
+vb2.public_key_metadata = [1, 2, 3]
+raw2: list[int] = vbmeta_pack(vb2)
+p2: AvbVBMeta = vbmeta_parse(raw2)
+k: list[str] = []
+for dd in p2.descriptors:
+    k.append(dd.kind)
+t.ok(k == ["hash", "hashtree", "kernel_cmdline", "chain_partition", "unknown", "property"], "all descriptor kinds parsed")
+t.ok(p2.descriptors[1].image_size == 123456 and p2.descriptors[1].fec_size == 4096 and p2.descriptors[1].hash_algorithm == "sha1" and p2.descriptors[1].digest == filled(20, 3), "hashtree fields")
+t.ok(p2.descriptors[2].cmdline == "androidboot.veritymode=eio" and p2.descriptors[3].public_key == filled(520, 7) and p2.descriptors[3].rollback_index_location == 2, "cmdline and chain fields")
+t.ok(p2.descriptors[4].tag == 99 and p2.descriptors[4].body == [1, 2, 3, 4, 5, 6, 7, 8], "unknown descriptor kept")
+t.ok(p2.public_key == filled(100, 5) and p2.public_key_metadata == [1, 2, 3], "key and metadata")
+t.ok(vbmeta_pack(p2) == raw2, "round trip with every kind")
+
+# ---- signed-looking vbmeta: algorithm SHA256_RSA2048 with a real hash
+vb3: AvbVBMeta = AvbVBMeta()
+vb3.descriptors.append(hd)
+vb3.algorithm = 1
+vb3.hash_offset = 0
+vb3.hash_size = 32
+vb3.signature_offset = 32
+vb3.signature_size = 256
+vb3.auth = filled(320, 0)
+vb3.public_key = filled(264, 1)
+tmp: list[int] = vbmeta_pack(vb3)
+hh: list[int] = sha256(tmp[0:256] + tmp[256 + 320:len(tmp)])
+i: int = 0
+while i < 32:
+    vb3.auth[i] = hh[i]
+    i += 1
+raw3: list[int] = vbmeta_pack(vb3)
+p3: AvbVBMeta = vbmeta_parse(raw3)
+t.ok(vbmeta_verify_hash(p3) and algorithm_name(p3) == "SHA256_RSA2048", "auth hash verifies")
+t.ok(public_key_sha256(p3) == to_hex(sha256(filled(264, 1))), "public key digest")
+tamper: list[int] = list(raw3)
+tamper[256 + 320 + 5] = tamper[256 + 320 + 5] ^ 1
+t.ok(not vbmeta_verify_hash(vbmeta_parse(tamper)), "tampered aux block fails the hash")
+t.ok(not vbmeta_verify_hash(vbmeta_parse(vbmeta_patch_flags(raw3, 2))), "flag patch invalidates the hash")
+
+# ---- flags
+fl: list[int] = vbmeta_patch_flags(raw, FLAG_HASHTREE_DISABLED | FLAG_VERIFICATION_DISABLED)
+t.ok(vbmeta_parse(fl).flags == 3 and fl[123] == 3 and fl[120] == 0, "flags patched at offset 120")
+t.ok(raw[120:124] == [0, 0, 0, 0], "source of the patch unchanged")
+u: list[int] = vbmeta_build_unsigned(p3, FLAG_VERIFICATION_DISABLED)
+pu: AvbVBMeta = vbmeta_parse(u)
+t.ok(pu.algorithm == 0 and len(pu.auth) == 0 and len(pu.public_key) == 0 and pu.flags == 2 and len(pu.descriptors) == 1, "unsigned build drops auth and key")
+t.ok(pu.descriptors[0].digest == hd.digest and pu.release_string == p3.release_string, "unsigned build keeps descriptors")
+t.ok(vbmeta_parse(vbmeta_build_unsigned(p3)).flags == 0, "flags kept when -1")
+t.ok(len(u) % 64 == 0 and vbmeta_total_size(u[0:256]) == len(u), "unsigned size is a multiple of 64")
+
+# ---- footer
+img: list[int] = list(payload)
+while len(img) % 64 != 0:
+    img.append(0)
+ft: AvbFooter = AvbFooter()
+ft.original_image_size = len(payload)
+ft.vbmeta_offset = len(img)
+ft.vbmeta_size = len(raw)
+part: list[int] = list(img)
+part.extend(raw)
+while (len(part) + 64) % 4096 != 0:
+    part.append(0)
+part.extend(footer_pack(ft))
+t.ok(len(footer_pack(ft)) == 64 and len(part) % 4096 == 0, "footer is 64 bytes")
+t.ok(footer_present(part) and not footer_present(payload), "footer detection")
+fp: AvbFooter = footer_parse(part)
+t.ok(fp.original_image_size == len(payload) and fp.vbmeta_offset == len(img) and fp.vbmeta_size == len(raw) and fp.version_major == 1, "footer fields")
+t.ok(footer_pack(fp) == part[len(part) - 64:len(part)], "footer round trip")
+t.ok(footer_vbmeta(part).release_string == "avb_test 1.0", "vbmeta found through the footer")
+t.ok(image_original(part) == payload, "original image recovered")
+t.ok(hash_descriptor_check(footer_vbmeta(part).descriptors[0], image_original(part)), "descriptor matches the original image")
+pp: list[int] = image_patch_flags(part, 3)
+t.ok(footer_vbmeta(pp).flags == 3 and pp[0:len(img)] == part[0:len(img)] and footer_vbmeta(part).flags == 0, "footer image flag patch")
+inplace: list[int] = list(raw)
+patch_flags(inplace, 0, 1)
+t.ok(inplace[123] == 1, "in place patch")
+
+# ---- corrupt input
+t.ok(raises_parse([]), "empty rejected")
+t.ok(raises_parse(raw[0:100]), "short header rejected")
+t.ok(raises_parse(raw[0:len(raw) - 64]), "truncated image rejected")
+bm: list[int] = list(raw)
+bm[0] = 66
+t.ok(raises_parse(bm), "bad magic rejected")
+bv: list[int] = list(raw)
+bv[7] = 2
+t.ok(raises_parse(bv), "major version 2 rejected")
+ba: list[int] = list(raw)
+ba[31] = 9
+t.ok(raises_parse(ba), "unknown algorithm rejected")
+bh: list[int] = list(raw)
+bh[12] = 255
+t.ok(raises_parse(bh), "huge size rejected")
+bl: list[int] = list(raw)
+bl[256 + 15] = 7
+t.ok(raises_parse(bl), "odd descriptor length rejected")
+bk: list[int] = list(raw)
+bk[256 + 15] = 240
+t.ok(raises_parse(bk), "descriptor longer than the block rejected")
+bo: list[int] = list(raw)
+bo[104 + 6] = 200
+t.ok(raises_parse(bo), "descriptors outside the aux block rejected")
+nf: bool = False
+try:
+    footer_parse(payload)
+except ValueError:
+    nf = True
+t.ok(nf, "no footer rejected")
+bf: list[int] = list(part)
+bf[len(bf) - 64 + 27] = 255
+bf[len(bf) - 64 + 26] = 255
+nf2: bool = False
+try:
+    footer_parse(bf)
+except ValueError:
+    nf2 = True
+t.ok(nf2, "footer offsets outside image rejected")
+hb: list[int] = list(raw)
+hb[256 + 15] = 8
+t.ok(raises_parse(hb), "hash descriptor too short rejected")
+
+print(str(t.passed) + " passed, " + str(t.failed) + " failed")
+if t.failed > 0:
+    raise ValueError("tests failed")

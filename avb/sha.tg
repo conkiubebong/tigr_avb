@@ -1,0 +1,318 @@
+"""SHA-256 and SHA-512 over integer byte lists, in pure Tigr.
+
+Tigr ints are signed 64-bit and trap on overflow, so SHA-256 works on 32-bit
+values kept masked, and SHA-512 keeps every 64-bit word as a pair of 32-bit
+halves. `Hasher` is the streaming interface (update in pieces, then digest);
+`sha256` and `sha512` hash a whole list at once.
+"""
+
+M32: int = 0xFFFFFFFF
+
+K256: list[int] = [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2]
+H256: list[int] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
+K512_HI: list[int] = [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2, 0xca273ece, 0xd186b8c7, 0xeada7dd6, 0xf57d4f7f, 0x06f067aa, 0x0a637dc5, 0x113f9804, 0x1b710b35, 0x28db77f5, 0x32caab7b, 0x3c9ebe0a, 0x431d67c4, 0x4cc5d4be, 0x597f299c, 0x5fcb6fab, 0x6c44198c]
+K512_LO: list[int] = [0xd728ae22, 0x23ef65cd, 0xec4d3b2f, 0x8189dbbc, 0xf348b538, 0xb605d019, 0xaf194f9b, 0xda6d8118, 0xa3030242, 0x45706fbe, 0x4ee4b28c, 0xd5ffb4e2, 0xf27b896f, 0x3b1696b1, 0x25c71235, 0xcf692694, 0x9ef14ad2, 0x384f25e3, 0x8b8cd5b5, 0x77ac9c65, 0x592b0275, 0x6ea6e483, 0xbd41fbd4, 0x831153b5, 0xee66dfab, 0x2db43210, 0x98fb213f, 0xbeef0ee4, 0x3da88fc2, 0x930aa725, 0xe003826f, 0x0a0e6e70, 0x46d22ffc, 0x5c26c926, 0x5ac42aed, 0x9d95b3df, 0x8baf63de, 0x3c77b2a8, 0x47edaee6, 0x1482353b, 0x4cf10364, 0xbc423001, 0xd0f89791, 0x0654be30, 0xd6ef5218, 0x5565a910, 0x5771202a, 0x32bbd1b8, 0xb8d2d0c8, 0x5141ab53, 0xdf8eeb99, 0xe19b48a8, 0xc5c95a63, 0xe3418acb, 0x7763e373, 0xd6b2b8a3, 0x5defb2fc, 0x43172f60, 0xa1f0ab72, 0x1a6439ec, 0x23631e28, 0xde82bde9, 0xb2c67915, 0xe372532b, 0xea26619c, 0x21c0c207, 0xcde0eb1e, 0xee6ed178, 0x72176fba, 0xa2c898a6, 0xbef90dae, 0x131c471b, 0x23047d84, 0x40c72493, 0x15c9bebc, 0x9c100d4c, 0xcb3e42b6, 0xfc657e2a, 0x3ad6faec, 0x4a475817]
+H512_HI: list[int] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
+H512_LO: list[int] = [0xf3bcc908, 0x84caa73b, 0xfe94f82b, 0x5f1d36f1, 0xade682d1, 0x2b3e6c1f, 0xfb41bd6b, 0x137e2179]
+
+
+def _rotr32(x: int, n: int) -> int:
+    return ((x >> n) | (x << (32 - n))) & M32
+
+
+def _block256(h: list[int], w: list[int], data: list[int], off: int) -> None:
+    i: int = 0
+    while i < 16:
+        p: int = off + i * 4
+        w[i] = ((data[p] & 255) << 24) | ((data[p + 1] & 255) << 16) | ((data[p + 2] & 255) << 8) | (data[p + 3] & 255)
+        i += 1
+    while i < 64:
+        x: int = w[i - 15]
+        y: int = w[i - 2]
+        s0: int = _rotr32(x, 7) ^ _rotr32(x, 18) ^ (x >> 3)
+        s1: int = _rotr32(y, 17) ^ _rotr32(y, 19) ^ (y >> 10)
+        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) & M32
+        i += 1
+    a: int = h[0]
+    b: int = h[1]
+    c: int = h[2]
+    d: int = h[3]
+    e: int = h[4]
+    f: int = h[5]
+    g: int = h[6]
+    hh: int = h[7]
+    i = 0
+    while i < 64:
+        t1: int = hh + (_rotr32(e, 6) ^ _rotr32(e, 11) ^ _rotr32(e, 25)) + ((e & f) ^ ((e ^ M32) & g)) + K256[i] + w[i]
+        t2: int = (_rotr32(a, 2) ^ _rotr32(a, 13) ^ _rotr32(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))
+        hh = g
+        g = f
+        f = e
+        e = (d + t1) & M32
+        d = c
+        c = b
+        b = a
+        a = (t1 + t2) & M32
+        i += 1
+    h[0] = (h[0] + a) & M32
+    h[1] = (h[1] + b) & M32
+    h[2] = (h[2] + c) & M32
+    h[3] = (h[3] + d) & M32
+    h[4] = (h[4] + e) & M32
+    h[5] = (h[5] + f) & M32
+    h[6] = (h[6] + g) & M32
+    h[7] = (h[7] + hh) & M32
+
+
+def _rh(h: int, l: int, n: int) -> int:
+    """High half of a 64-bit rotate right by n of the word (h, l)."""
+    a: int = h
+    b: int = l
+    k: int = n
+    if k >= 32:
+        a = l
+        b = h
+        k = k - 32
+    if k == 0:
+        return a
+    return ((a >> k) | (b << (32 - k))) & M32
+
+
+def _rl(h: int, l: int, n: int) -> int:
+    """Low half of a 64-bit rotate right by n of the word (h, l)."""
+    a: int = h
+    b: int = l
+    k: int = n
+    if k >= 32:
+        a = l
+        b = h
+        k = k - 32
+    if k == 0:
+        return b
+    return ((b >> k) | (a << (32 - k))) & M32
+
+
+def _block512(hh: list[int], hl: list[int], wh: list[int], wl: list[int], data: list[int], off: int) -> None:
+    i: int = 0
+    while i < 16:
+        p: int = off + i * 8
+        wh[i] = ((data[p] & 255) << 24) | ((data[p + 1] & 255) << 16) | ((data[p + 2] & 255) << 8) | (data[p + 3] & 255)
+        wl[i] = ((data[p + 4] & 255) << 24) | ((data[p + 5] & 255) << 16) | ((data[p + 6] & 255) << 8) | (data[p + 7] & 255)
+        i += 1
+    while i < 80:
+        xh: int = wh[i - 15]
+        xl: int = wl[i - 15]
+        yh: int = wh[i - 2]
+        yl: int = wl[i - 2]
+        s0h: int = _rh(xh, xl, 1) ^ _rh(xh, xl, 8) ^ (xh >> 7)
+        s0l: int = _rl(xh, xl, 1) ^ _rl(xh, xl, 8) ^ (((xl >> 7) | (xh << 25)) & M32)
+        s1h: int = _rh(yh, yl, 19) ^ _rh(yh, yl, 61) ^ (yh >> 6)
+        s1l: int = _rl(yh, yl, 19) ^ _rl(yh, yl, 61) ^ (((yl >> 6) | (yh << 26)) & M32)
+        lo: int = wl[i - 16] + s0l + wl[i - 7] + s1l
+        wl[i] = lo & M32
+        wh[i] = (wh[i - 16] + s0h + wh[i - 7] + s1h + (lo >> 32)) & M32
+        i += 1
+    ah: int = hh[0]
+    al: int = hl[0]
+    bh: int = hh[1]
+    bl: int = hl[1]
+    ch: int = hh[2]
+    cl: int = hl[2]
+    dh: int = hh[3]
+    dl: int = hl[3]
+    eh: int = hh[4]
+    el: int = hl[4]
+    fh: int = hh[5]
+    fl: int = hl[5]
+    gh: int = hh[6]
+    gl: int = hl[6]
+    hhh: int = hh[7]
+    hhl: int = hl[7]
+    i = 0
+    while i < 80:
+        e1h: int = _rh(eh, el, 14) ^ _rh(eh, el, 18) ^ _rh(eh, el, 41)
+        e1l: int = _rl(eh, el, 14) ^ _rl(eh, el, 18) ^ _rl(eh, el, 41)
+        chh: int = (eh & fh) ^ ((eh ^ M32) & gh)
+        chl: int = (el & fl) ^ ((el ^ M32) & gl)
+        t1l: int = hhl + e1l + chl + K512_LO[i] + wl[i]
+        t1h: int = hhh + e1h + chh + K512_HI[i] + wh[i] + (t1l >> 32)
+        t1l = t1l & M32
+        t1h = t1h & M32
+        a0h: int = _rh(ah, al, 28) ^ _rh(ah, al, 34) ^ _rh(ah, al, 39)
+        a0l: int = _rl(ah, al, 28) ^ _rl(ah, al, 34) ^ _rl(ah, al, 39)
+        mjh: int = (ah & bh) ^ (ah & ch) ^ (bh & ch)
+        mjl: int = (al & bl) ^ (al & cl) ^ (bl & cl)
+        t2l: int = a0l + mjl
+        t2h: int = a0h + mjh + (t2l >> 32)
+        t2l = t2l & M32
+        t2h = t2h & M32
+        hhh = gh
+        hhl = gl
+        gh = fh
+        gl = fl
+        fh = eh
+        fl = el
+        nl: int = dl + t1l
+        eh = (dh + t1h + (nl >> 32)) & M32
+        el = nl & M32
+        dh = ch
+        dl = cl
+        ch = bh
+        cl = bl
+        bh = ah
+        bl = al
+        ml: int = t1l + t2l
+        ah = (t1h + t2h + (ml >> 32)) & M32
+        al = ml & M32
+        i += 1
+    vh: list[int] = [ah, bh, ch, dh, eh, fh, gh, hhh]
+    vl: list[int] = [al, bl, cl, dl, el, fl, gl, hhl]
+    j: int = 0
+    while j < 8:
+        s: int = hl[j] + vl[j]
+        hh[j] = (hh[j] + vh[j] + (s >> 32)) & M32
+        hl[j] = s & M32
+        j += 1
+
+
+class Hasher:
+    """Streaming SHA-256 or SHA-512. `Hasher("sha256")`, `update(bytes)` as
+    often as needed, `digest()` (does not disturb the running state)."""
+    algo: str
+    block: int
+    h: list[int]
+    hl: list[int]
+    w: list[int]
+    wl: list[int]
+    buf: list[int]
+    total: int
+
+    def __init__(self, algo: str) -> None:
+        if algo != "sha256" and algo != "sha512":
+            raise ValueError("avb: unsupported hash algorithm '" + algo + "'")
+        self.algo = algo
+        self.buf = []
+        self.total = 0
+        self.hl = []
+        if algo == "sha256":
+            self.block = 64
+            self.h = list(H256)
+            self.w = [0] * 64
+            self.wl = []
+        else:
+            self.block = 128
+            self.h = list(H512_HI)
+            self.hl = list(H512_LO)
+            self.w = [0] * 80
+            self.wl = [0] * 80
+
+    def _run(self, h: list[int], hl: list[int], data: list[int], off: int) -> None:
+        if self.algo == "sha256":
+            _block256(h, self.w, data, off)
+        else:
+            _block512(h, hl, self.w, self.wl, data, off)
+
+    def update(self, data: list[int]) -> None:
+        n: int = len(data)
+        self.total += n
+        pos: int = 0
+        bs: int = self.block
+        if len(self.buf) > 0:
+            while pos < n and len(self.buf) < bs:
+                self.buf.append(data[pos] & 255)
+                pos += 1
+            if len(self.buf) < bs:
+                return
+            self._run(self.h, self.hl, self.buf, 0)
+            self.buf = []
+        while pos + bs <= n:
+            self._run(self.h, self.hl, data, pos)
+            pos += bs
+        while pos < n:
+            self.buf.append(data[pos] & 255)
+            pos += 1
+
+    def digest(self) -> list[int]:
+        h: list[int] = list(self.h)
+        hl: list[int] = list(self.hl)
+        bs: int = self.block
+        tail: list[int] = list(self.buf)
+        tail.append(128)
+        lenbytes: int = 8
+        if bs == 128:
+            lenbytes = 16
+        while (len(tail) + lenbytes) % bs != 0:
+            tail.append(0)
+        k: int = 0
+        while k < lenbytes - 8:
+            tail.append(0)
+            k += 1
+        bits: int = self.total * 8
+        sh: int = 56
+        while sh >= 0:
+            tail.append((bits >> sh) & 255)
+            sh -= 8
+        pos: int = 0
+        while pos < len(tail):
+            self._run(h, hl, tail, pos)
+            pos += bs
+        out: list[int] = []
+        j: int = 0
+        words: int = 8
+        while j < words:
+            if bs == 64:
+                out.append((h[j] >> 24) & 255)
+                out.append((h[j] >> 16) & 255)
+                out.append((h[j] >> 8) & 255)
+                out.append(h[j] & 255)
+            else:
+                out.append((h[j] >> 24) & 255)
+                out.append((h[j] >> 16) & 255)
+                out.append((h[j] >> 8) & 255)
+                out.append(h[j] & 255)
+                out.append((hl[j] >> 24) & 255)
+                out.append((hl[j] >> 16) & 255)
+                out.append((hl[j] >> 8) & 255)
+                out.append(hl[j] & 255)
+            j += 1
+        return out
+
+
+def sha256(data: list[int]) -> list[int]:
+    """SHA-256 digest (32 byte values) of `data`."""
+    hs: Hasher = Hasher("sha256")
+    hs.update(data)
+    return hs.digest()
+
+
+def sha512(data: list[int]) -> list[int]:
+    """SHA-512 digest (64 byte values) of `data`."""
+    hs: Hasher = Hasher("sha512")
+    hs.update(data)
+    return hs.digest()
+
+
+def hash_size(algo: str) -> int:
+    """Digest size in bytes of "sha256" (32) or "sha512" (64); raises ValueError otherwise."""
+    if algo == "sha256":
+        return 32
+    if algo == "sha512":
+        return 64
+    raise ValueError("avb: unsupported hash algorithm '" + algo + "'")
+
+
+def to_hex(data: list[int]) -> str:
+    digits: str = "0123456789abcdef"
+    out: str = ""
+    for b in data:
+        out += digits[(b >> 4) & 15] + digits[b & 15]
+    return out
+
+
+def from_hex(text: str) -> list[int]:
+    out: list[int] = []
+    i: int = 0
+    while i + 1 < len(text):
+        out.append(int(text[i:i + 2], 16))
+        i += 2
+    return out

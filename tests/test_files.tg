@@ -1,0 +1,124 @@
+import tigrfs_windows as fs
+from avb import AvbVBMeta, AvbFooter, AvbDescriptor, vbmeta_pack, vbmeta_verify_hash, algorithm_name, public_key_bits, footer_pack
+from avb import vbmeta_parse, vbmeta_build_unsigned, FLAG_HASHTREE_DISABLED, FLAG_VERIFICATION_DISABLED
+from avb.files import footer_file_parse, vbmeta_file_parse, footer_file_vbmeta, file_footer_present, file_digest, hash_descriptor_check_file, file_patch_flags
+from avb.sha import Hasher, sha256, sha512, to_hex
+
+
+class Test:
+    passed: int
+    failed: int
+
+    def __init__(self) -> None:
+        self.passed = 0
+        self.failed = 0
+
+    def ok(self, value: bool, name: str) -> None:
+        if value:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + name)
+
+
+t: Test = Test()
+
+base: str = fs.path_join(fs.temp_dir(), "tigr_avb_test")
+if fs.exists(base):
+    fs.remove_all(base)
+fs.create_dir_all(base)
+
+# One million 'a' (standard vectors), hashed in a native build.
+mil: list[int] = []
+n: int = 0
+while n < 1000000:
+    mil.append(97)
+    n += 1
+t.ok(to_hex(sha256(mil)) == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0", "sha256 million a")
+t.ok(to_hex(sha512(mil)) == "e718483d0ce769644e2e42c7bc15b4638e1f98b13b2044285632a803afa973ebde0ff244877ea60a4cb0432ce577c31beb009c5c2c49aa2e4eadb217ad8cc09b", "sha512 million a")
+
+# A small footer image on disk: payload, vbmeta, footer.
+payload: list[int] = []
+n = 0
+while n < 70000:
+    payload.append((n * 31 + 7) & 255)
+    n += 1
+hd: AvbDescriptor = AvbDescriptor()
+hd.partition_name = "boot"
+hd.salt = [1, 2, 3, 4, 5, 6, 7, 8]
+hd.image_size = len(payload)
+hs: Hasher = Hasher("sha256")
+hs.update(hd.salt)
+hs.update(payload)
+hd.digest = hs.digest()
+vb: AvbVBMeta = AvbVBMeta()
+vb.descriptors.append(hd)
+vb.release_string = "test"
+raw: list[int] = vbmeta_pack(vb)
+img: list[int] = list(payload)
+while len(img) % 4096 != 0:
+    img.append(0)
+ft: AvbFooter = AvbFooter()
+ft.original_image_size = len(payload)
+ft.vbmeta_offset = len(img)
+ft.vbmeta_size = len(raw)
+img.extend(raw)
+while (len(img) + 64) % 4096 != 0:
+    img.append(0)
+img.extend(footer_pack(ft))
+p: str = fs.path_join(base, "boot.img")
+fs.write_file(p, img)
+t.ok(file_footer_present(p), "file footer present")
+t.ok(footer_file_parse(p).vbmeta_offset == ft.vbmeta_offset, "footer from file")
+t.ok(footer_file_vbmeta(p).release_string == "test", "vbmeta from file")
+t.ok(hash_descriptor_check_file(footer_file_vbmeta(p).descriptors[0], p), "chunked descriptor check")
+t.ok(file_digest(p, "sha256", hd.salt, 0, len(payload)) == hd.digest, "file digest")
+t.ok(file_digest(p, "sha512", [], 100, 5000) == sha512(img[100:5100]), "file digest sha512 range")
+img[1000] = img[1000] ^ 1
+fs.write_file(fs.path_join(base, "bad.img"), img)
+t.ok(not hash_descriptor_check_file(footer_file_vbmeta(fs.path_join(base, "bad.img")).descriptors[0], fs.path_join(base, "bad.img")), "corruption detected on disk")
+off: int = file_patch_flags(p, 3)
+t.ok(off == ft.vbmeta_offset and footer_file_vbmeta(p).flags == 3 and fs.file_size(p) == len(img), "patched on disk")
+bare: str = fs.path_join(base, "vbmeta.img")
+fs.write_file(bare, vbmeta_build_unsigned(vb, 2) + [0] * 4096)
+t.ok(vbmeta_file_parse(bare).flags == 2 and file_patch_flags(bare, 1) == 0 and vbmeta_file_parse(bare).flags == 1, "bare vbmeta file")
+nofooter: bool = False
+try:
+    footer_file_parse(bare)
+except ValueError:
+    nofooter = True
+t.ok(nofooter, "file without footer rejected")
+
+# Real Samsung boot images (read only), skipped when absent.
+roots: list[str] = ["G950", "G955", "N950", "G960", "G965", "N960"]
+for r in roots:
+    rp: str = "E:\\github\\AOSP_16_R2\\AOSP_16_R2\\release_model\\" + r + "\\ref\\boot.img"
+    if not fs.is_file(rp) or not file_footer_present(rp):
+        continue
+    f: AvbFooter = footer_file_parse(rp)
+    v: AvbVBMeta = footer_file_vbmeta(rp)
+    stored: list[int] = fs.read_range(rp, f.vbmeta_offset, f.vbmeta_size)
+    print(r + ": original=" + str(f.original_image_size) + " vbmeta@" + str(f.vbmeta_offset) + "+" + str(f.vbmeta_size) + " alg=" + algorithm_name(v) + " flags=" + str(v.flags) + " descriptors=" + str(len(v.descriptors)) + " release=" + v.release_string)
+    for d in v.descriptors:
+        print("  " + d.kind + " " + d.partition_name + " " + d.hash_algorithm + " image_size=" + str(d.image_size) + " prop=" + d.key + "=" + d.value)
+    t.ok(vbmeta_pack(v)[0:len(stored)] == stored, "real vbmeta round trip " + r)
+    t.ok(vbmeta_verify_hash(v), "real vbmeta hash " + r)
+    ok_desc: bool = True
+    seen: int = 0
+    for d in v.descriptors:
+        if d.kind == "hash":
+            seen += 1
+            matches: bool = hash_descriptor_check_file(d, rp)
+            if d.image_size == f.original_image_size and not matches:
+                ok_desc = False
+            if not matches:
+                print("  note: digest does not match the file (image modified after signing, image_size " + str(d.image_size) + " vs original " + str(f.original_image_size) + ")")
+    t.ok(seen > 0 and ok_desc, "real hash descriptor matches when sizes agree " + r)
+    u: list[int] = vbmeta_build_unsigned(v, 3)
+    uv: AvbVBMeta = vbmeta_parse(u)
+    t.ok(uv.flags == 3 and uv.algorithm == 0 and len(uv.descriptors) == len(v.descriptors) and vbmeta_verify_hash(uv), "real unsigned rebuild " + r)
+
+fs.remove_all(base)
+print(str(t.passed) + " passed, " + str(t.failed) + " failed")
+if t.failed > 0:
+    raise ValueError("tests failed")

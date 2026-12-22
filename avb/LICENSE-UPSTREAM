@@ -1,0 +1,8 @@
+Format definition: Android Verified Boot 2.0, as documented in AOSP external/avb
+(libavb: avb_vbmeta_image.h, avb_footer.h, avb_descriptor.h; Apache-2.0, see LICENSE-APACHE) and
+README.md of that project.
+
+This module contains no code from AOSP or any other project. It is written from the format
+description. SHA-256 and SHA-512 follow FIPS 180-4 (constants are derived from the prime roots)
+and are checked against the standard test vectors and, for real data, against the digests
+stored in Samsung boot images.

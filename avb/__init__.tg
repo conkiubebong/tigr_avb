@@ -1,1 +1,680 @@
-# avb: public re-exports for tigr_avb
+"""Android Verified Boot 2.0 (AVB): vbmeta images, footers and descriptors.
+
+Written from the AVB format (libavb avb_vbmeta_image.h, avb_footer.h,
+avb_descriptor.h). Everything is big-endian. Data are `list[int]` byte values.
+
+A vbmeta image is a 256 byte header, an authentication block (hash and
+signature) and an auxiliary block (descriptors, public key, key metadata).
+A partition protected by a footer ends with a 64 byte `AVBf` footer that points
+to the vbmeta image stored after the partition data.
+
+Limits of this version: RSA signatures are neither made nor checked. A vbmeta
+that is rebuilt with `vbmeta_build_unsigned` has algorithm NONE and no
+authentication block; any change to header or descriptors invalidates the
+original hash and signature (`vbmeta_verify_hash` then returns False). SHA-256
+and SHA-512 are supported for descriptors; SHA-1 and MD5 are not.
+"""
+
+from avb.sha import Hasher, sha256, sha512, hash_size, to_hex, from_hex
+
+AVB_MAGIC: str = "AVB0"
+AVB_FOOTER_MAGIC: str = "AVBf"
+HEADER_SIZE: int = 256
+FOOTER_SIZE: int = 64
+FLAGS_OFFSET: int = 120
+
+FLAG_HASHTREE_DISABLED: int = 1
+FLAG_VERIFICATION_DISABLED: int = 2
+
+TAG_PROPERTY: int = 0
+TAG_HASHTREE: int = 1
+TAG_HASH: int = 2
+TAG_KERNEL_CMDLINE: int = 3
+TAG_CHAIN_PARTITION: int = 4
+
+ALGORITHM_NAMES: list[str] = ["NONE", "SHA256_RSA2048", "SHA256_RSA4096", "SHA256_RSA8192", "SHA512_RSA2048", "SHA512_RSA4096", "SHA512_RSA8192"]
+
+
+# ---------------------------------------------------------------- helpers
+
+def _be32(d: list[int], o: int) -> int:
+    return ((d[o] & 255) << 24) | ((d[o + 1] & 255) << 16) | ((d[o + 2] & 255) << 8) | (d[o + 3] & 255)
+
+
+def _be64(d: list[int], o: int) -> int:
+    if (d[o] & 128) != 0:
+        raise ValueError("avb: 64-bit value too large")
+    hi: int = _be32(d, o)
+    return (hi << 32) | _be32(d, o + 4)
+
+
+def _put32(out: list[int], v: int) -> None:
+    out.append((v >> 24) & 255)
+    out.append((v >> 16) & 255)
+    out.append((v >> 8) & 255)
+    out.append(v & 255)
+
+
+def _put64(out: list[int], v: int) -> None:
+    _put32(out, (v >> 32) & 0xFFFFFFFF)
+    _put32(out, v & 0xFFFFFFFF)
+
+
+def _pad(out: list[int], n: int) -> None:
+    k: int = 0
+    while k < n:
+        out.append(0)
+        k += 1
+
+
+def _round(n: int, m: int) -> int:
+    return ((n + m - 1) // m) * m
+
+
+def _bytes_of(s: str) -> list[int]:
+    out: list[int] = []
+    for ch in s:
+        out.append(ord(ch) & 255)
+    return out
+
+
+def _text_of(d: list[int]) -> str:
+    out: str = ""
+    for b in d:
+        out += chr(b & 255)
+    return out
+
+
+def _fixed_text(d: list[int]) -> str:
+    """Text of a NUL padded field."""
+    out: str = ""
+    for b in d:
+        if b == 0:
+            break
+        out += chr(b & 255)
+    return out
+
+
+def _fixed_put(out: list[int], s: str, n: int) -> None:
+    if len(s) > n:
+        raise ValueError("avb: text too long for its field: " + s)
+    for ch in s:
+        out.append(ord(ch) & 255)
+    _pad(out, n - len(s))
+
+
+def _need(d: list[int], o: int, n: int, what: str) -> None:
+    if o < 0 or n < 0 or o + n > len(d):
+        raise ValueError("avb: " + what + " is outside the data")
+
+
+# ------------------------------------------------------------ descriptors
+
+class AvbDescriptor:
+    """One descriptor. `kind` is "property", "hashtree", "hash",
+    "kernel_cmdline", "chain_partition" or "unknown"; only the fields of that
+    kind are used. `body` keeps the bytes after the 16 byte descriptor header
+    of an unknown descriptor."""
+    tag: int
+    kind: str
+    body: list[int]
+    partition_name: str
+    hash_algorithm: str
+    salt: list[int]
+    digest: list[int]
+    image_size: int
+    flags: int
+    dm_verity_version: int
+    tree_offset: int
+    tree_size: int
+    data_block_size: int
+    hash_block_size: int
+    fec_num_roots: int
+    fec_offset: int
+    fec_size: int
+    cmdline: str
+    rollback_index_location: int
+    public_key: list[int]
+    key: str
+    value: str
+
+    def __init__(self) -> None:
+        self.tag = TAG_HASH
+        self.kind = "hash"
+        self.body = []
+        self.partition_name = ""
+        self.hash_algorithm = "sha256"
+        self.salt = []
+        self.digest = []
+        self.image_size = 0
+        self.flags = 0
+        self.dm_verity_version = 1
+        self.tree_offset = 0
+        self.tree_size = 0
+        self.data_block_size = 4096
+        self.hash_block_size = 4096
+        self.fec_num_roots = 0
+        self.fec_offset = 0
+        self.fec_size = 0
+        self.cmdline = ""
+        self.rollback_index_location = 0
+        self.public_key = []
+        self.key = ""
+        self.value = ""
+
+
+def _kind_of(tag: int) -> str:
+    if tag == TAG_PROPERTY:
+        return "property"
+    if tag == TAG_HASHTREE:
+        return "hashtree"
+    if tag == TAG_HASH:
+        return "hash"
+    if tag == TAG_KERNEL_CMDLINE:
+        return "kernel_cmdline"
+    if tag == TAG_CHAIN_PARTITION:
+        return "chain_partition"
+    return "unknown"
+
+
+def _parse_descriptor(tag: int, b: list[int]) -> AvbDescriptor:
+    """`b` is the body after the 16 byte descriptor header."""
+    d: AvbDescriptor = AvbDescriptor()
+    d.tag = tag
+    d.kind = _kind_of(tag)
+    if d.kind == "unknown":
+        d.body = list(b)
+        return d
+    if d.kind == "hash":
+        if len(b) < 116:
+            raise ValueError("avb: hash descriptor is too short")
+        d.image_size = _be64(b, 0)
+        d.hash_algorithm = _fixed_text(b[8:40])
+        nl: int = _be32(b, 40)
+        sl: int = _be32(b, 44)
+        dl: int = _be32(b, 48)
+        d.flags = _be32(b, 52)
+        _need(b, 116, nl + sl + dl, "hash descriptor payload")
+        d.partition_name = _text_of(b[116:116 + nl])
+        d.salt = b[116 + nl:116 + nl + sl]
+        d.digest = b[116 + nl + sl:116 + nl + sl + dl]
+    elif d.kind == "hashtree":
+        if len(b) < 164:
+            raise ValueError("avb: hashtree descriptor is too short")
+        d.dm_verity_version = _be32(b, 0)
+        d.image_size = _be64(b, 4)
+        d.tree_offset = _be64(b, 12)
+        d.tree_size = _be64(b, 20)
+        d.data_block_size = _be32(b, 28)
+        d.hash_block_size = _be32(b, 32)
+        d.fec_num_roots = _be32(b, 36)
+        d.fec_offset = _be64(b, 40)
+        d.fec_size = _be64(b, 48)
+        d.hash_algorithm = _fixed_text(b[56:88])
+        nl2: int = _be32(b, 88)
+        sl2: int = _be32(b, 92)
+        dl2: int = _be32(b, 96)
+        d.flags = _be32(b, 100)
+        _need(b, 164, nl2 + sl2 + dl2, "hashtree descriptor payload")
+        d.partition_name = _text_of(b[164:164 + nl2])
+        d.salt = b[164 + nl2:164 + nl2 + sl2]
+        d.digest = b[164 + nl2 + sl2:164 + nl2 + sl2 + dl2]
+    elif d.kind == "kernel_cmdline":
+        if len(b) < 8:
+            raise ValueError("avb: kernel cmdline descriptor is too short")
+        d.flags = _be32(b, 0)
+        cl: int = _be32(b, 4)
+        _need(b, 8, cl, "kernel cmdline")
+        d.cmdline = _text_of(b[8:8 + cl])
+    elif d.kind == "chain_partition":
+        if len(b) < 76:
+            raise ValueError("avb: chain partition descriptor is too short")
+        d.rollback_index_location = _be32(b, 0)
+        nl3: int = _be32(b, 4)
+        kl: int = _be32(b, 8)
+        d.flags = _be32(b, 12)
+        _need(b, 76, nl3 + kl, "chain partition payload")
+        d.partition_name = _text_of(b[76:76 + nl3])
+        d.public_key = b[76 + nl3:76 + nl3 + kl]
+    else:
+        if len(b) < 16:
+            raise ValueError("avb: property descriptor is too short")
+        kn: int = _be64(b, 0)
+        vn: int = _be64(b, 8)
+        _need(b, 16, kn + vn + 2, "property payload")
+        d.key = _text_of(b[16:16 + kn])
+        d.value = _text_of(b[17 + kn:17 + kn + vn])
+    return d
+
+
+def descriptor_pack(d: AvbDescriptor) -> list[int]:
+    """Bytes of one descriptor, header included, padded to 8 bytes."""
+    b: list[int] = []
+    if d.kind == "unknown":
+        b.extend(d.body)
+    elif d.kind == "hash":
+        _put64(b, d.image_size)
+        _fixed_put(b, d.hash_algorithm, 32)
+        _put32(b, len(d.partition_name))
+        _put32(b, len(d.salt))
+        _put32(b, len(d.digest))
+        _put32(b, d.flags)
+        _pad(b, 60)
+        b.extend(_bytes_of(d.partition_name))
+        b.extend(d.salt)
+        b.extend(d.digest)
+    elif d.kind == "hashtree":
+        _put32(b, d.dm_verity_version)
+        _put64(b, d.image_size)
+        _put64(b, d.tree_offset)
+        _put64(b, d.tree_size)
+        _put32(b, d.data_block_size)
+        _put32(b, d.hash_block_size)
+        _put32(b, d.fec_num_roots)
+        _put64(b, d.fec_offset)
+        _put64(b, d.fec_size)
+        _fixed_put(b, d.hash_algorithm, 32)
+        _put32(b, len(d.partition_name))
+        _put32(b, len(d.salt))
+        _put32(b, len(d.digest))
+        _put32(b, d.flags)
+        _pad(b, 60)
+        b.extend(_bytes_of(d.partition_name))
+        b.extend(d.salt)
+        b.extend(d.digest)
+    elif d.kind == "kernel_cmdline":
+        _put32(b, d.flags)
+        _put32(b, len(d.cmdline))
+        b.extend(_bytes_of(d.cmdline))
+    elif d.kind == "chain_partition":
+        _put32(b, d.rollback_index_location)
+        _put32(b, len(d.partition_name))
+        _put32(b, len(d.public_key))
+        _put32(b, d.flags)
+        _pad(b, 60)
+        b.extend(_bytes_of(d.partition_name))
+        b.extend(d.public_key)
+    elif d.kind == "property":
+        _put64(b, len(d.key))
+        _put64(b, len(d.value))
+        b.extend(_bytes_of(d.key))
+        b.append(0)
+        b.extend(_bytes_of(d.value))
+        b.append(0)
+    else:
+        raise ValueError("avb: unknown descriptor kind '" + d.kind + "'")
+    _pad(b, _round(len(b), 8) - len(b))
+    out: list[int] = []
+    _put64(out, d.tag)
+    _put64(out, len(b))
+    out.extend(b)
+    return out
+
+
+def hash_descriptor_start(d: AvbDescriptor) -> Hasher:
+    """A hasher already fed with the descriptor's salt; feed the partition
+    data (the first `image_size` bytes) and pass it to `hash_descriptor_finish`."""
+    hs: Hasher = Hasher(d.hash_algorithm)
+    hs.update(d.salt)
+    return hs
+
+
+def hash_descriptor_finish(d: AvbDescriptor, hs: Hasher) -> bool:
+    """True when the digest of the fed data equals the descriptor's digest."""
+    return hs.digest() == d.digest
+
+
+def hash_descriptor_compute(d: AvbDescriptor, data: list[int]) -> list[int]:
+    """Digest of salt + data[0:image_size]. Raises ValueError if `data` is shorter than image_size."""
+    if len(data) < d.image_size:
+        raise ValueError("avb: data is shorter than the descriptor image_size")
+    hs: Hasher = hash_descriptor_start(d)
+    hs.update(data[0:d.image_size])
+    return hs.digest()
+
+
+def hash_descriptor_check(d: AvbDescriptor, data: list[int]) -> bool:
+    """True when `data` (the partition content) matches the hash descriptor."""
+    if d.kind != "hash":
+        raise ValueError("avb: not a hash descriptor")
+    if len(data) < d.image_size:
+        return False
+    return hash_descriptor_compute(d, data) == d.digest
+
+
+# ----------------------------------------------------------------- vbmeta
+
+class AvbVBMeta:
+    """A parsed vbmeta image. `auth` is the authentication block as stored
+    (hash, signature, padding), `header_raw` and `aux_raw` the stored header
+    and auxiliary block, used by `vbmeta_verify_hash`."""
+    version_major: int
+    version_minor: int
+    algorithm: int
+    hash_offset: int
+    hash_size: int
+    signature_offset: int
+    signature_size: int
+    rollback_index: int
+    flags: int
+    rollback_index_location: int
+    release_string: str
+    auth: list[int]
+    public_key: list[int]
+    public_key_metadata: list[int]
+    descriptors: list[AvbDescriptor]
+    header_raw: list[int]
+    aux_raw: list[int]
+
+    def __init__(self) -> None:
+        self.version_major = 1
+        self.version_minor = 0
+        self.algorithm = 0
+        self.hash_offset = 0
+        self.hash_size = 0
+        self.signature_offset = 0
+        self.signature_size = 0
+        self.rollback_index = 0
+        self.flags = 0
+        self.rollback_index_location = 0
+        self.release_string = ""
+        self.auth = []
+        self.public_key = []
+        self.public_key_metadata = []
+        self.descriptors = []
+        self.header_raw = []
+        self.aux_raw = []
+
+
+def vbmeta_magic_at(data: list[int], offset: int = 0) -> bool:
+    """True when `data` has the "AVB0" magic at `offset`."""
+    if offset < 0 or offset + 4 > len(data):
+        return False
+    return data[offset] == 65 and data[offset + 1] == 86 and data[offset + 2] == 66 and data[offset + 3] == 48
+
+
+def vbmeta_total_size(header: list[int]) -> int:
+    """Size of the whole vbmeta image (header + auth + aux) from its first 256 bytes."""
+    if len(header) < HEADER_SIZE or not vbmeta_magic_at(header, 0):
+        raise ValueError("avb: not a vbmeta header (bad magic or too short)")
+    return HEADER_SIZE + _be64(header, 12) + _be64(header, 20)
+
+
+def vbmeta_parse(data: list[int], offset: int = 0) -> AvbVBMeta:
+    """Parse the vbmeta image at `offset` of `data`. Raises ValueError for a bad
+    magic, an unsupported major version, truncation or out of range blocks.
+    Bytes after the image (partition padding) are ignored."""
+    _need(data, offset, HEADER_SIZE, "vbmeta header")
+    if not vbmeta_magic_at(data, offset):
+        raise ValueError("avb: bad vbmeta magic")
+    h: list[int] = data[offset:offset + HEADER_SIZE]
+    vb: AvbVBMeta = AvbVBMeta()
+    vb.version_major = _be32(h, 4)
+    vb.version_minor = _be32(h, 8)
+    if vb.version_major != 1:
+        raise ValueError("avb: unsupported required libavb version " + str(vb.version_major))
+    auth_size: int = _be64(h, 12)
+    aux_size: int = _be64(h, 20)
+    vb.algorithm = _be32(h, 28)
+    if vb.algorithm > 6:
+        raise ValueError("avb: unknown algorithm type " + str(vb.algorithm))
+    vb.hash_offset = _be64(h, 32)
+    vb.hash_size = _be64(h, 40)
+    vb.signature_offset = _be64(h, 48)
+    vb.signature_size = _be64(h, 56)
+    key_off: int = _be64(h, 64)
+    key_size: int = _be64(h, 72)
+    meta_off: int = _be64(h, 80)
+    meta_size: int = _be64(h, 88)
+    desc_off: int = _be64(h, 96)
+    desc_size: int = _be64(h, 104)
+    vb.rollback_index = _be64(h, 112)
+    vb.flags = _be32(h, 120)
+    vb.rollback_index_location = _be32(h, 124)
+    vb.release_string = _fixed_text(h[128:176])
+    if auth_size > len(data) or aux_size > len(data):
+        raise ValueError("avb: vbmeta block sizes exceed the data")
+    _need(data, offset, HEADER_SIZE + auth_size + aux_size, "vbmeta image")
+    if vb.hash_offset + vb.hash_size > auth_size or vb.signature_offset + vb.signature_size > auth_size:
+        raise ValueError("avb: hash or signature is outside the authentication block")
+    if key_off + key_size > aux_size or meta_off + meta_size > aux_size or desc_off + desc_size > aux_size:
+        raise ValueError("avb: key, metadata or descriptors are outside the auxiliary block")
+    a0: int = offset + HEADER_SIZE
+    vb.header_raw = h
+    vb.auth = data[a0:a0 + auth_size]
+    vb.aux_raw = data[a0 + auth_size:a0 + auth_size + aux_size]
+    aux: list[int] = vb.aux_raw
+    vb.public_key = aux[key_off:key_off + key_size]
+    vb.public_key_metadata = aux[meta_off:meta_off + meta_size]
+    p: int = desc_off
+    end: int = desc_off + desc_size
+    while p < end:
+        if p + 16 > end:
+            raise ValueError("avb: truncated descriptor header")
+        tag: int = _be64(aux, p)
+        nb: int = _be64(aux, p + 8)
+        if (nb % 8) != 0 or p + 16 + nb > end:
+            raise ValueError("avb: bad descriptor length")
+        vb.descriptors.append(_parse_descriptor(tag, aux[p + 16:p + 16 + nb]))
+        p += 16 + nb
+    return vb
+
+
+def vbmeta_pack(vb: AvbVBMeta) -> list[int]:
+    """Serialise `vb`: header, the stored authentication block, then an
+    auxiliary block laid out as avbtool does (descriptors, public key, key
+    metadata, padded to 64). An unmodified vbmeta from avbtool comes back byte
+    for byte. After any change the stored hash and signature no longer match."""
+    desc: list[int] = []
+    for d in vb.descriptors:
+        desc.extend(descriptor_pack(d))
+    aux: list[int] = []
+    aux.extend(desc)
+    key_off: int = len(aux)
+    aux.extend(vb.public_key)
+    meta_off: int = len(aux)
+    aux.extend(vb.public_key_metadata)
+    _pad(aux, _round(len(aux), 64) - len(aux))
+    h: list[int] = []
+    h.extend(_bytes_of(AVB_MAGIC))
+    _put32(h, vb.version_major)
+    _put32(h, vb.version_minor)
+    _put64(h, len(vb.auth))
+    _put64(h, len(aux))
+    _put32(h, vb.algorithm)
+    _put64(h, vb.hash_offset)
+    _put64(h, vb.hash_size)
+    _put64(h, vb.signature_offset)
+    _put64(h, vb.signature_size)
+    _put64(h, key_off)
+    _put64(h, len(vb.public_key))
+    _put64(h, meta_off)
+    _put64(h, len(vb.public_key_metadata))
+    _put64(h, 0)
+    _put64(h, len(desc))
+    _put64(h, vb.rollback_index)
+    _put32(h, vb.flags)
+    _put32(h, vb.rollback_index_location)
+    _fixed_put(h, vb.release_string, 48)
+    _pad(h, HEADER_SIZE - len(h))
+    out: list[int] = []
+    out.extend(h)
+    out.extend(vb.auth)
+    out.extend(aux)
+    return out
+
+
+def vbmeta_build_unsigned(vb: AvbVBMeta, flags: int = -1) -> list[int]:
+    """A NEW vbmeta with the same descriptors, rollback index, release string
+    and version as `vb`, but algorithm NONE: no authentication block, no public
+    key. Same as `avbtool make_vbmeta_image` without a key. `flags` replaces the
+    header flags (FLAG_HASHTREE_DISABLED | FLAG_VERIFICATION_DISABLED); -1 keeps
+    them. `vb` is not changed."""
+    n: AvbVBMeta = AvbVBMeta()
+    n.version_major = vb.version_major
+    n.version_minor = vb.version_minor
+    n.rollback_index = vb.rollback_index
+    n.rollback_index_location = vb.rollback_index_location
+    n.release_string = vb.release_string
+    n.descriptors = vb.descriptors
+    n.flags = vb.flags
+    if flags >= 0:
+        n.flags = flags
+    return vbmeta_pack(n)
+
+
+def patch_flags(data: list[int], vbmeta_offset: int, flags: int) -> None:
+    """Set the flags field (offset 120) of the vbmeta header at `vbmeta_offset`
+    of `data`, in place. This is the Magisk style patch: the rest of the image,
+    its hash and signature are untouched, so the signature no longer matches; a
+    bootloader that honours VERIFICATION_DISABLED skips the check."""
+    _need(data, vbmeta_offset, HEADER_SIZE, "vbmeta header")
+    if not vbmeta_magic_at(data, vbmeta_offset):
+        raise ValueError("avb: bad vbmeta magic")
+    o: int = vbmeta_offset + FLAGS_OFFSET
+    data[o] = (flags >> 24) & 255
+    data[o + 1] = (flags >> 16) & 255
+    data[o + 2] = (flags >> 8) & 255
+    data[o + 3] = flags & 255
+
+
+def vbmeta_patch_flags(data: list[int], flags: int) -> list[int]:
+    """Copy of the vbmeta image `data` (starting at offset 0) with new header flags."""
+    out: list[int] = list(data)
+    patch_flags(out, 0, flags)
+    return out
+
+
+def vbmeta_verify_hash(vb: AvbVBMeta) -> bool:
+    """Check the hash in the authentication block against header + auxiliary
+    block as parsed (integrity only; the RSA signature is not checked).
+    Algorithm NONE has nothing to check and returns True."""
+    if vb.algorithm == 0:
+        return True
+    algo: str = "sha256"
+    if vb.algorithm >= 4:
+        algo = "sha512"
+    hs: Hasher = Hasher(algo)
+    hs.update(vb.header_raw)
+    hs.update(vb.aux_raw)
+    stored: list[int] = vb.auth[vb.hash_offset:vb.hash_offset + vb.hash_size]
+    return hs.digest() == stored
+
+
+def algorithm_name(vb: AvbVBMeta) -> str:
+    return ALGORITHM_NAMES[vb.algorithm]
+
+
+def public_key_bits(vb: AvbVBMeta) -> int:
+    """RSA modulus size in bits of the embedded public key, 0 when there is none."""
+    if len(vb.public_key) < 8:
+        return 0
+    return _be32(vb.public_key, 0)
+
+
+def public_key_sha256(vb: AvbVBMeta) -> str:
+    """Hex SHA-256 of the embedded AVB public key blob ("" when none)."""
+    if len(vb.public_key) == 0:
+        return ""
+    return to_hex(sha256(vb.public_key))
+
+
+def find_descriptor(vb: AvbVBMeta, kind: str, partition_name: str = "") -> int:
+    """Index of the first descriptor of `kind` (and of that partition name when
+    given), or -1."""
+    i: int = 0
+    while i < len(vb.descriptors):
+        d: AvbDescriptor = vb.descriptors[i]
+        if d.kind == kind and (partition_name == "" or d.partition_name == partition_name):
+            return i
+        i += 1
+    return -1
+
+
+# ----------------------------------------------------------------- footer
+
+class AvbFooter:
+    """The 64 byte footer at the end of a partition image."""
+    version_major: int
+    version_minor: int
+    original_image_size: int
+    vbmeta_offset: int
+    vbmeta_size: int
+
+    def __init__(self) -> None:
+        self.version_major = 1
+        self.version_minor = 0
+        self.original_image_size = 0
+        self.vbmeta_offset = 0
+        self.vbmeta_size = 0
+
+
+def footer_present(data: list[int]) -> bool:
+    """True when the last 64 bytes of `data` start with "AVBf"."""
+    n: int = len(data)
+    if n < FOOTER_SIZE:
+        return False
+    return data[n - 64] == 65 and data[n - 63] == 86 and data[n - 62] == 66 and data[n - 61] == 102
+
+
+def footer_parse_bytes(f: list[int]) -> AvbFooter:
+    """Parse the 64 footer bytes. Raises ValueError on a bad magic or version."""
+    if len(f) != FOOTER_SIZE or not (f[0] == 65 and f[1] == 86 and f[2] == 66 and f[3] == 102):
+        raise ValueError("avb: no AVB footer")
+    ft: AvbFooter = AvbFooter()
+    ft.version_major = _be32(f, 4)
+    ft.version_minor = _be32(f, 8)
+    if ft.version_major != 1:
+        raise ValueError("avb: unsupported footer version " + str(ft.version_major))
+    ft.original_image_size = _be64(f, 12)
+    ft.vbmeta_offset = _be64(f, 20)
+    ft.vbmeta_size = _be64(f, 28)
+    return ft
+
+
+def footer_parse(data: list[int]) -> AvbFooter:
+    """Parse the footer at the end of the partition image `data`; checks that
+    the vbmeta it points to lies inside `data` before the footer."""
+    if len(data) < FOOTER_SIZE:
+        raise ValueError("avb: image shorter than a footer")
+    ft: AvbFooter = footer_parse_bytes(data[len(data) - FOOTER_SIZE:len(data)])
+    if ft.original_image_size > len(data) - FOOTER_SIZE or ft.vbmeta_offset + ft.vbmeta_size > len(data) - FOOTER_SIZE or ft.original_image_size > ft.vbmeta_offset:
+        raise ValueError("avb: footer offsets are outside the image")
+    return ft
+
+
+def footer_pack(ft: AvbFooter) -> list[int]:
+    """The 64 footer bytes."""
+    out: list[int] = []
+    out.extend(_bytes_of(AVB_FOOTER_MAGIC))
+    _put32(out, ft.version_major)
+    _put32(out, ft.version_minor)
+    _put64(out, ft.original_image_size)
+    _put64(out, ft.vbmeta_offset)
+    _put64(out, ft.vbmeta_size)
+    _pad(out, FOOTER_SIZE - len(out))
+    return out
+
+
+def footer_vbmeta(data: list[int]) -> AvbVBMeta:
+    """The vbmeta image that the footer of `data` points to."""
+    ft: AvbFooter = footer_parse(data)
+    return vbmeta_parse(data, ft.vbmeta_offset)
+
+
+def image_patch_flags(data: list[int], flags: int) -> list[int]:
+    """Copy of a partition image or vbmeta image with the header flags of its
+    vbmeta set. Uses the footer when there is one, else expects a vbmeta at
+    offset 0."""
+    out: list[int] = list(data)
+    if vbmeta_magic_at(out, 0):
+        patch_flags(out, 0, flags)
+    else:
+        patch_flags(out, footer_parse(out).vbmeta_offset, flags)
+    return out
+
+
+def image_original(data: list[int]) -> list[int]:
+    """The partition data without vbmeta and footer (the first original_image_size bytes)."""
+    ft: AvbFooter = footer_parse(data)
+    return data[0:ft.original_image_size]
