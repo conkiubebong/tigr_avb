@@ -1,29 +1,37 @@
 {
-    "name":  "tigr_avb",
-    "description":  "Android Verified Boot 2.0 (AVB) vbmeta image and footer parser, unsigned vbmeta builder, flag patcher and SHA-256/SHA-512 descriptor verification, in pure Tigr.",
-    "summary":  "Parse and rebuild Android Verified Boot 2.0 vbmeta images and footers (all descriptors), patch the HASHTREE/VERIFICATION_DISABLED flags, build an unsigned vbmeta, and check hash descriptors with built-in SHA-256/SHA-512; big images are handled in pieces.",
-    "domain":  "android-device",
-    "use_when":  "Disable AVB verification in a custom ROM (vbmeta flags, unsigned vbmeta), inspect vbmeta/boot/vendor_boot footers and descriptors, or check a partition against its hash descriptor; works with tigr_bootimg. No RSA signing.",
-    "keywords":  [
-                     "avb",
-                     "vbmeta",
-                     "verified boot",
-                     "android",
-                     "footer",
-                     "descriptor",
-                     "sha256",
-                     "sha512",
-                     "magisk",
-                     "rom"
-                 ],
-    "latest":  "",
-    "versions":  {
-
-                 },
-    "imports":  [
-                    "avb"
-                ],
-    "verified_targets":  [
-
-                         ]
+  "name": "tigr_avb",
+  "description": "Android Verified Boot 2.0 (AVB) vbmeta image and footer parser, unsigned vbmeta builder, flag patcher and SHA-256/SHA-512 descriptor verification, in pure Tigr.",
+  "summary": "Parse and rebuild Android Verified Boot 2.0 vbmeta images and footers (all descriptors), patch the HASHTREE/VERIFICATION_DISABLED flags, build an unsigned vbmeta, and check hash descriptors with built-in SHA-256/SHA-512; big images are handled in pieces.",
+  "domain": "android-device",
+  "use_when": "Disable AVB verification in a custom ROM (vbmeta flags, unsigned vbmeta), inspect vbmeta/boot/vendor_boot footers and descriptors, or check a partition against its hash descriptor; works with tigr_bootimg. No RSA signing.",
+  "keywords": [
+    "avb",
+    "vbmeta",
+    "verified boot",
+    "android",
+    "footer",
+    "descriptor",
+    "sha256",
+    "sha512",
+    "magisk",
+    "rom"
+  ],
+  "latest": "v0.1.0",
+  "versions": {
+    "v0.1.0": {
+      "url": "https://github.com/conkiubebong/tigr_avb/releases/download/v0.1.0/tigr_avb-v0.1.0.zip",
+      "sha256": "579076602edba77e25d6c7071a16138f82094aa913939fe84d854d7c52c08778",
+      "date": "2026-12-22",
+      "dependencies": {
+        "tigr_fs": "v0.2.2",
+        "tigr_win32": "v0.2.2"
+      }
+    }
+  },
+  "imports": [
+    "avb"
+  ],
+  "verified_targets": [
+    "windows-x64"
+  ]
 }
